@@ -2,14 +2,16 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 use uuid::Uuid;
 
 pub mod lamport;
-mod replica;
+#[cfg(feature = "serde")]
+mod serialize;
 mod undo;
+pub mod uuid_v7;
 
 /// The sequential semantics of one application edit.
 ///
@@ -40,10 +42,13 @@ pub trait Operation: Eq {
 
 /// An immutable unit of replication and selective undo.
 ///
-/// [`Change::edit`] and [`Change::undo`] generate ordinary UUIDv7s. To order
-/// new changes after the ones you've seen, use [`Replica::causal_uuid_v7`]
-/// or [`Replica::lamport`]. For retries, persist and resend the original
-/// change. Preserve imported IDs verbatim.
+/// Supply a fresh UUID for each new change. Reuse the original change for
+/// retries. The UUID determines both identity and replay order.
+///
+/// Ordinary UUIDv7s sort roughly by creation time, but a rename can sort
+/// before the edit that created the item, even if the user already saw it.
+/// To order a change after its dependencies, see [`uuid_v7::next_after`]
+/// for wall-clock time or [`lamport::next_after`] for logical time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Change<O> {
@@ -54,25 +59,20 @@ pub struct Change<O> {
 }
 
 impl<O> Change<O> {
-    /// Gives an application edit a fresh UUIDv7.
-    ///
-    /// IDs increase within a process, but not necessarily across replicas.
-    /// Even with synchronized clocks, two edits in the same millisecond can
-    /// sort in either order. For example, a rename can sort before the edit
-    /// that created the item, even if the user already saw it.
-    pub fn edit(operation: O) -> Self {
+    /// Pairs an application edit with its ID.
+    pub fn edit(id: Uuid, operation: O) -> Self {
         Self {
-            id: Uuid::now_v7(),
+            id,
             action: Action::Edit(operation),
         }
     }
 
-    /// Creates a cancellation. To redo, target the undo's own ID.
+    /// Creates a cancellation with its own `id`. To redo, target that ID.
     ///
     /// The target need not have arrived yet or sort before the undo.
-    pub fn undo(target: Uuid) -> Self {
+    pub fn undo(id: Uuid, target: Uuid) -> Self {
         Self {
-            id: Uuid::now_v7(),
+            id,
             action: Action::Undo(target),
         }
     }
@@ -88,10 +88,7 @@ pub enum Action<O> {
     Undo(Uuid),
 }
 
-/// How to refresh a view after a local edit, undo or merge.
-///
-/// [`Replica::edit`] and [`Replica::undo`] return this alongside the new ID.
-/// [`Replica::push`] and [`Materializer::push`] return one update per batch.
+/// How to refresh a view after a batch of changes in [`Materializer::push`].
 ///
 /// These hints depend on delivery order. Keep any reproducible transcript in
 /// [`Operation::State`] instead.
@@ -113,44 +110,6 @@ pub struct Collision {
     pub id: Uuid,
 }
 
-/// A materializer that also authors local changes.
-///
-/// Choose how to order local changes when creating the replica:
-///
-/// - [`Self::uuid_v7`] uses the local clock, ignoring other writers' clocks.
-/// - [`Self::causal_uuid_v7`] advances past the greatest known ID if necessary.
-/// - [`Self::lamport`] uses a logical counter instead of wall-clock time.
-///
-/// [`Self::edit`] and [`Self::undo`] insert the change before returning its ID
-/// and the resulting [`Update`]. Use [`Self::push`] to merge changes from
-/// other replicas or restore saved history, not to generate new IDs.
-///
-/// The two causal modes use the full history as their clock, including undos
-/// and cancelled edits. They order each local change after everything seen so
-/// far, but a concurrent change can still arrive later and sort earlier.
-pub struct Replica<O: Operation, R = ()> {
-    /// History and cached application state.
-    materializer: Materializer<O>,
-    /// Source of randomness for logical IDs, unused in UUIDv7 modes.
-    rng: R,
-    /// The chosen policy, fixed for the lifetime of the replica.
-    next_id: fn(Uuid, &mut R) -> Option<Uuid>,
-}
-
-/// Failure to author or merge changes on a [`Replica`].
-///
-/// [`Replica::push`] can only fail with a [`Collision`], which converts to
-/// this error with `?`.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum ReplicaError {
-    /// The next logical tick or millisecond would exceed 48 bits.
-    #[error("change ID clock exhausted")]
-    ClockExhausted,
-    /// Two different actions claimed the same ID.
-    #[error(transparent)]
-    Collision(#[from] Collision),
-}
-
 /// A grow-only operation set and its cached sequential interpretation.
 ///
 /// The only way to change the projection is to [`push`](Self::push) immutable
@@ -159,6 +118,11 @@ pub enum ReplicaError {
 /// different documents or incompatible rules apart.
 ///
 /// Storage grows with the entire history, including cancelled changes.
+///
+/// With `serde`, a materializer serializes as `seed` and `changes` in UUID
+/// order. Deserialization passes the history through [`Self::push`], rejecting
+/// conflicting IDs and reconstructing the projection and cancellation set.
+/// Changing the semantics of an operation changes how old documents load.
 #[derive(Clone, Debug)]
 pub struct Materializer<O: Operation> {
     /// Starting point for every cold replay.
@@ -166,7 +130,7 @@ pub struct Materializer<O: Operation> {
     /// Immutable changes indexed by identity and ordered for replay.
     changes: BTreeMap<Uuid, Change<O>>,
     /// Targets of active undos, including changes not yet received.
-    cancelled: HashSet<Uuid>,
+    cancelled: BTreeSet<Uuid>,
     /// Projection of all active edits in the current set.
     state: O::State,
 }
@@ -178,7 +142,7 @@ impl<O: Operation> Materializer<O> {
             state: seed.clone(),
             seed,
             changes: BTreeMap::new(),
-            cancelled: HashSet::new(),
+            cancelled: BTreeSet::new(),
         }
     }
 
@@ -199,6 +163,15 @@ impl<O: Operation> Materializer<O> {
     /// received later can sort before any change already in the set.
     pub fn changes(&self) -> impl DoubleEndedIterator<Item = &Change<O>> + ExactSizeIterator {
         self.changes.values()
+    }
+
+    /// Returns the greatest ID in the history, including undos and cancelled
+    /// edits, or `None` for an empty history.
+    ///
+    /// Use this as a starting point for [`lamport::next_after`] or
+    /// [`uuid_v7::next_after`], not as a synchronization cursor.
+    pub fn last_id(&self) -> Option<Uuid> {
+        self.changes.last_key_value().map(|(&id, _)| id)
     }
 
     /// Looks up a change by identity, regardless of cancellation.
@@ -235,7 +208,7 @@ impl<O: Operation> Materializer<O> {
     ) -> Result<Update<O::Effect>, Collision> {
         let mut fresh = BTreeMap::new();
         let mut replay = false;
-        let last = self.changes.last_key_value().map(|(&id, _)| id);
+        let last = self.last_id();
         for change in incoming {
             let id = change.id;
             if let Some(known) = self.changes.get(&id).or_else(|| fresh.get(&id)) {

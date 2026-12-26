@@ -1,6 +1,6 @@
 //! Resolves cancellation independently of UUID and delivery order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
@@ -12,9 +12,9 @@ use crate::{Action, Change};
 /// been resolved. Even a cancelled undo must retire its edge so that its
 /// target can become ready. Only cycles remain at the end: every outgoing
 /// edge of a cycle stays inside it, so none can suppress an ordinary edit.
-pub(super) fn resolve<'a, O: 'a>(changes: impl Iterator<Item = &'a Change<O>>) -> HashSet<Uuid> {
-    let mut targets = HashMap::new();
-    let mut pending = HashMap::<Uuid, usize>::new();
+pub(super) fn resolve<'a, O: 'a>(changes: impl Iterator<Item = &'a Change<O>>) -> BTreeSet<Uuid> {
+    let mut targets = BTreeMap::new();
+    let mut pending = BTreeMap::<Uuid, usize>::new();
     for change in changes {
         if let Action::Undo(target) = change.action {
             targets.insert(change.id, target);
@@ -27,7 +27,7 @@ pub(super) fn resolve<'a, O: 'a>(changes: impl Iterator<Item = &'a Change<O>>) -
         .filter(|id| !pending.contains_key(*id))
         .copied()
         .collect();
-    let mut cancelled = HashSet::new();
+    let mut cancelled = BTreeSet::new();
     while let Some(id) = ready.pop() {
         let target = targets[&id];
         if !cancelled.contains(&id) {

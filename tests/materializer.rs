@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashSet},
 };
 
-use opset::{Action, Change, Collision, Materializer, Operation, Update};
+use opset::{Action, Change, Collision, Materializer, Operation, Update, lamport};
 use proptest::{collection::vec, prop_assert_eq, proptest};
 use uuid::Uuid;
 
@@ -31,30 +31,37 @@ fn id(n: u64) -> Uuid {
 
 /// Creates a mark at a known position in history.
 fn edit(n: u64) -> Change<Mark> {
-    Change {
-        id: id(n),
-        action: Action::Edit(Mark(n as u8)),
-    }
+    Change::edit(id(n), Mark(n as u8))
 }
 
 /// Creates an undo with no ordering constraint relative to its target.
 fn undo<O>(n: u64, target: u64) -> Change<O> {
-    Change {
-        id: id(n),
-        action: Action::Undo(id(target)),
-    }
+    Change::undo(id(n), id(target))
 }
 
-/// Local edits and undos share a single increasing sequence of IDs.
+/// Forks can share a logical tick and resume after cancelled edits and undos.
 #[test]
-fn local_changes_follow_creation_order() {
-    let mut previous = Change::edit(Mark(0)).id;
-    for _ in 0..128 {
-        let undo = Change::<Mark>::undo(previous);
-        let next = Change::edit(Mark(1));
-        assert!(previous < undo.id && undo.id < next.id);
-        previous = next.id;
-    }
+fn fork_history() -> Result<(), Collision> {
+    let mut alice = Materializer::default();
+    assert_eq!(alice.last_id(), None);
+    alice.push([edit(1), undo(2, 1)])?;
+    let previous = alice.last_id().expect("history includes undo");
+    assert_eq!(previous, id(2));
+    let mut bob = alice.clone();
+    let left = lamport::next_after(previous, id(3)).expect("tick available");
+    let right = lamport::next_after(previous, id(4)).expect("tick available");
+    alice.push([Change::edit(left, Mark(3))])?;
+    bob.push([Change::edit(right, Mark(4))])?;
+    assert_eq!(alice.state(), &[3]);
+    assert_eq!(bob.state(), &[4]);
+    alice.push(bob.changes().cloned())?;
+    bob.push(alice.changes().cloned())?;
+    assert_eq!(alice.state(), &[3, 4]);
+    assert_eq!(alice.state(), bob.state());
+    alice.push([Change::undo(id(5), right)])?;
+    assert!(alice.is_cancelled(right));
+    assert_eq!(alice.last_id(), Some(right));
+    Ok(())
 }
 
 /// Previously saved edits and undos must still decode and retain their shape.
@@ -74,6 +81,38 @@ fn saved_history() -> Result<(), serde_json::Error> {
     let changes = [edit(1), undo(2, 1)];
     assert_eq!(serde_json::to_value(&changes)?, saved);
     assert_eq!(serde_json::from_value::<Vec<Change<Mark>>>(saved)?, changes);
+    Ok(())
+}
+
+/// Loading a document restores the seed and pending undos without cached state.
+#[cfg(feature = "serde")]
+#[test]
+fn saved_document() -> Result<(), Box<dyn std::error::Error>> {
+    let mut original = Materializer::new(vec![9]);
+    original.push([undo(4, 5), edit(2), edit(1), undo(3, 2)])?;
+    let mut saved = serde_json::to_value(&original)?;
+    assert_eq!(
+        saved,
+        serde_json::json!({
+            "seed": [9],
+            "changes": [edit(1), edit(2), undo::<Mark>(3, 2), undo::<Mark>(4, 5)],
+        })
+    );
+    let mut restored: Materializer<Mark> = serde_json::from_value(saved.clone())?;
+    assert!(restored.changes().eq(original.changes()));
+    assert_eq!(restored.state(), &[9, 1]);
+    restored.push([edit(5)])?;
+    assert_eq!(restored.state(), &[9, 1]);
+    restored.push([undo(6, 3)])?;
+    assert_eq!(restored.state(), &[9, 1, 2]);
+
+    saved["changes"][1] = serde_json::to_value(undo::<Mark>(1, 2))?;
+    let error = serde_json::from_value::<Materializer<Mark>>(saved).expect_err("conflict");
+    assert!(
+        error
+            .to_string()
+            .contains(&Collision { id: id(1) }.to_string())
+    );
     Ok(())
 }
 
@@ -103,10 +142,7 @@ impl Operation for Edit {
 #[test]
 fn undo_creation_preserves_dependent_edits() -> Result<(), Collision> {
     let mut doc = Materializer::default();
-    let change = |n, op| Change {
-        id: id(n),
-        action: Action::Edit(op),
-    };
+    let change = |n, op| Change::edit(id(n), op);
     doc.push([change(1, Edit::Create), change(2, Edit::Rename)])?;
     assert_eq!(doc.state(), &Some("Buy oat milk"));
     doc.push([undo(3, 1)])?;
@@ -200,10 +236,7 @@ impl Operation for Count {
 /// Unsorted appends run once in order, echoes never, late batches replay once.
 #[test]
 fn cache_work() -> Result<(), Collision> {
-    let change = |n| Change {
-        id: id(n),
-        action: Action::Edit(Count),
-    };
+    let change = |n| Change::edit(id(n), Count);
     let mut doc = Materializer::default();
     doc.push((1..=100_000).map(|n| change(n * 2)))?;
     assert_eq!(CALLS.replace(0), 100_000);

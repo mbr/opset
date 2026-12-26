@@ -1,7 +1,7 @@
 [package]
 name = "opset"
 description = "Replicated state machines from ordered operation sets"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -17,10 +17,9 @@ default = ["serde"]
 serde = ["dep:serde", "uuid/serde"]
 
 [dependencies]
-rand_core = "0.10"
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
-uuid = { version = "1.30", features = ["js", "v7", "v8"] }
+uuid = { version = "1.30", features = ["v8"] }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
