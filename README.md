@@ -6,47 +6,79 @@ Replicas exchange immutable **changes**, not snapshots. Merging means taking the
 
 ## Example
 
-Consider a drawing with a stack of translucent layers. The order matters: a blue layer over a yellow one looks different from yellow over blue. Each replica can paint locally, exchange changes later and agree on the stack without a server choosing the order.
+Alice and Bob share a todo list. While offline, Alice checks off a task and Bob renames it. When they sync, both edits survive. Alice can even undo her checkmark without losing Bob's new title.
 
-Implement [`Operation`] for a paint stroke. The state is the ordered stack. The effect is `()` because this example has no UI to refresh.
+Implement [`Operation`] as if there were only one user. The ID of the `Add` change doubles as the task ID, so later edits can refer to the task even if its title changes.
 
 ```rust
+use std::collections::BTreeMap;
 use upset::{Change, Materializer, Operation};
 use uuid::Uuid;
 
-#[derive(Clone, Eq, PartialEq)]
-struct Paint(&'static str);
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Task {
+    title: String,
+    done: bool,
+}
 
-impl Operation for Paint {
-    type State = Vec<(Uuid, &'static str)>;
+#[derive(Clone, Eq, PartialEq)]
+enum Edit {
+    Add(String),
+    Rename(Uuid, String),
+    SetDone(Uuid, bool),
+}
+
+impl Operation for Edit {
+    type State = BTreeMap<Uuid, Task>;
     type Effect = ();
 
-    fn apply(&self, id: Uuid, layers: &mut Self::State) {
-        layers.push((id, self.0));
+    fn apply(&self, id: Uuid, tasks: &mut Self::State) {
+        match self {
+            Edit::Add(title) => {
+                tasks.insert(id, Task { title: title.clone(), done: false });
+            }
+            Edit::Rename(task, title) => {
+                if let Some(task) = tasks.get_mut(task) {
+                    task.title = title.clone();
+                }
+            }
+            Edit::SetDone(task, done) => {
+                if let Some(task) = tasks.get_mut(task) {
+                    task.done = *done;
+                }
+            }
+        }
     }
 }
 
-let mut alice = Materializer::<Paint>::default();
-let mut bob = Materializer::<Paint>::default();
-let blue = Change::edit(Paint("blue"));
-let blue_id = blue.id;
-alice.push([blue])?;
-bob.push([Change::edit(Paint("yellow"))])?;
+let mut alice = Materializer::<Edit>::default();
+let mut bob = Materializer::<Edit>::default();
+let add = Change::edit(Edit::Add("Buy milk".into()));
+let milk = add.id;
+alice.push([add.clone()])?;
+bob.push([add])?;
 
-// Each side can send everything it knows. Echoes are harmless.
+// Edit the same task independently.
+let check = Change::edit(Edit::SetDone(milk, true));
+let check_id = check.id;
+alice.push([check])?;
+bob.push([Change::edit(Edit::Rename(milk, "Buy oat milk".into()))])?;
+
+// Exchange histories. Changes already seen are ignored.
 alice.push(bob.changes().cloned())?;
 bob.push(alice.changes().cloned())?;
 assert_eq!(alice.state(), bob.state());
-assert_eq!(alice.state().len(), 2);
+assert_eq!(alice.state()[&milk].title, "Buy oat milk");
+assert!(alice.state()[&milk].done);
 
-// Remove only Alice's contribution, without restoring an old snapshot.
-let undo = Change::undo(blue_id);
+// Undo the checkmark, not the task or its new title.
+let undo = Change::undo(check_id);
 let undo_id = undo.id;
 alice.push([undo])?;
-assert_eq!(alice.state().len(), 1);
-assert_eq!(alice.state()[0].1, "yellow");
+assert!(!alice.state()[&milk].done);
+assert_eq!(alice.state()[&milk].title, "Buy oat milk");
 
-// Redo restores the original layer at its original position.
+// Redo by undoing the undo.
 alice.push([Change::undo(undo_id)])?;
 assert_eq!(alice.into_state(), bob.into_state());
 # Ok::<(), upset::Collision>(())
@@ -68,9 +100,9 @@ The reference algorithm is short:
 
 An active undo cancels its target even if the target has not arrived yet. If two people undo the same change, undoing just one of those undos does not bring it back. Self-undos and cycles of undos have no outgoing effect.
 
-Undo does not cancel dependent operations. If you undo the creation of a layer, a later rename still runs. Your application decides what a rename of a missing layer means. Redoing the creation can make the rename effective again.
+Undo does not cancel dependent operations. If Alice undoes `Add`, Bob's `Rename` still runs. In this example it does nothing because the task is missing. Redoing `Add` restores the task with Bob's title.
 
-**UUIDv7 approximates wall-clock order, not causality.** If the rename sorts before the creation due to clock skew, a rename that ignores missing layers will stay ineffective even after both changes arrive. Put required initial properties in the creation edit. For a gesture that must be undone as a unit, use one operation, not a delivery batch.
+**UUIDv7 approximates wall-clock order, not causality.** If clock skew causes `Rename` to sort before `Add`, the task keeps its original title even after both changes arrive. Put required initial properties in the creation edit. For a gesture that must be undone as a unit, use one operation, not a delivery batch.
 
 ## Keeping a view up to date
 
