@@ -22,7 +22,7 @@ To merge two sets of operations, we simply take their union, just as before. So 
 apply: (State, Operation) -> State
 ```
 
-There's one important restriction on our operations: applying them has to be deterministic. Given the same state and the same operation, we must always end up with the same new state. So if we want to create a thing with a random color, we'd better roll the dice when creating the operation, not when applying it!
+There's one important restriction on our operations: applying them has to be deterministic. Given the same state and the same operation, we must always end up with the same new state.
 
 The one thing we still have to take into account is _conflict-freeness_: sometimes operations might seem nonsensical. For example, if Alice deletes thing `X` on her machine and Bob updates thing `X` on his, we might end up with `CreateThing(X), DeleteThing(X), UpdateThing(X)` when we order the merged set by timestamp.
 
@@ -32,13 +32,17 @@ We have to define what happens even for these "nonsensical" operations. One simp
 
 `upset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (be mindful of clock skew, though: `upset` trusts that clocks are reasonably in sync).
 
-Now what if Alice decides she didn't want to delete `X` after all? We can't very well remove `DeleteThing(X)` from our grow-only set. So we add _another_ operation, `Undo`, which takes the ID of the operation we'd like to undo. `upset` simply skips Alice's `DeleteThing(X)` when applying the operations, and all of a sudden Bob's `UpdateThing(X)` makes sense again! We didn't even have to teach `upset` how to undelete a thing. And since `Undo` is itself an operation with an ID, we get redo for free by undoing the undo!
+These UUIDs often pull double duty. If an operation creates an item, we can reuse the UUID of the operation as the ID of the item. In our example, `X` could simply be the UUID of the `CreateThing` operation.
 
-Applying all the operations to our initial state to arrive at the current state is called _materialization_. The aptly named [`Materializer`] takes care of this for us. Now it would be a little silly to do this every time we add a todo, so `upset` keeps the current state around. As long as new edits sort after the ones we already have, we just apply them to the current state. If an operation sneaks in somewhere in the middle or we get an `Undo`, we start over from scratch.
+`upset` also has built-in undo support: assume Alice decides she didn't want to delete `X` after all. We can't very well remove `DeleteThing(X)` from our grow-only set. So we add _another_ operation, `Undo`, which takes the ID of the operation we'd like to undo. `upset` simply skips Alice's `DeleteThing(X)` when applying the operations, and all of a sudden Bob's `UpdateThing(X)` makes sense again! Since `Undo` is itself an operation with an ID, we get redo for free by undoing the undo!
 
-How do Alice and Bob get hold of each other's operations? `upset` has no idea. You can have them write to the same PostgreSQL table, for example, or mail each other USB sticks.
+Applying all the operations to our initial state to arrive at the current state is called _materialization_, which the aptly named [`Materializer`] takes care of.
 
-One slightly unfortunate consequence of using a grow-only set is that, well, it grows. `upset` keeps the entire set in memory and makes no attempt to compact it. Even if Alice and Bob manage to finish and delete every last todo, we still have all the operations that got them there.
+Materialization is incremental: as long as new edits sort after all previously known operations, we can simply apply them to the current state. If we receive an operation that needs to be inserted somewhere in the middle, or an `Undo`, we have to rebuild the state from scratch.
+
+`upset` makes no assumptions about how operations are exchanged between replicas. That's application-specific.
+
+One downside of this approach is that we have to keep the entire history of operations around. `upset` keeps these in memory and makes no attempt at garbage collection or compaction.
 
 ## Example
 
