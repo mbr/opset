@@ -1,0 +1,208 @@
+//! End-to-end checks for the ordered projection and its incremental cache.
+
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
+};
+
+use proptest::{collection::vec, prop_assert_eq, proptest};
+use upset::{Action, Change, Collision, Materializer, Operation, Update};
+use uuid::Uuid;
+
+/// An order-sensitive edit with an observable effect for every invocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Mark(u8);
+
+impl Operation for Mark {
+    type State = Vec<u8>;
+    type Effect = Uuid;
+
+    fn apply(&self, id: Uuid, state: &mut Self::State) -> Self::Effect {
+        state.push(self.0);
+        id
+    }
+}
+
+/// Makes the relative order of fixture changes explicit within a millisecond.
+fn id(n: u64) -> Uuid {
+    Uuid::from_u128(0x019c_0000_0000_7000_8000_0000_0000_0000 + u128::from(n))
+}
+
+/// Creates a mark at a known position in history.
+fn edit(n: u64) -> Change<Mark> {
+    Change {
+        id: id(n),
+        action: Action::Edit(Mark(n as u8)),
+    }
+}
+
+/// Creates an undo with no ordering constraint relative to its target.
+fn undo(n: u64, target: u64) -> Change<Mark> {
+    Change {
+        id: id(n),
+        action: Action::Undo(id(target)),
+    }
+}
+
+/// A pending undo must also apply to an edit arriving on the append path.
+#[test]
+fn undo_before_target_and_independent_redos() -> Result<(), Collision> {
+    let mut doc = Materializer::new(vec![7]);
+    doc.push([undo(10, 20)])?;
+    assert!(doc.is_cancelled(id(20)));
+    assert_eq!(doc.get(id(20)), None);
+    assert_eq!(doc.push([edit(20)])?, Update::Incremental(vec![]));
+    assert_eq!(doc.state(), &[7]);
+
+    doc.push([undo(30, 20), undo(40, 10)])?;
+    assert!(doc.is_cancelled(id(10)));
+    assert!(doc.is_cancelled(id(20)));
+    doc.push([undo(50, 30)])?;
+    assert_eq!(doc.state(), &[7, 20]);
+    assert_eq!(doc.get(id(20)), Some(&edit(20)));
+    Ok(())
+}
+
+/// An incoming edge cannot break an undo cycle or make it propagate.
+#[test]
+fn cycles_are_inert() -> Result<(), Collision> {
+    let mut doc = Materializer::default();
+    doc.push([undo(1, 2), undo(2, 1), undo(3, 1), undo(4, 4), edit(5)])?;
+    assert!(doc.is_cancelled(id(1)));
+    assert!(!doc.is_cancelled(id(2)));
+    assert!(!doc.is_cancelled(id(4)));
+    assert_eq!(doc.state(), &[5]);
+    Ok(())
+}
+
+/// Conflicts within a batch or against history must not leak other changes.
+#[test]
+fn collisions_reject_the_entire_batch() -> Result<(), Collision> {
+    let mut doc = Materializer::default();
+    doc.push([edit(1)])?;
+    assert_eq!(
+        doc.push([edit(2), undo(1, 2)]),
+        Err(Collision { id: id(1) })
+    );
+    assert_eq!(
+        doc.push([edit(2), edit(3), undo(3, 1)]),
+        Err(Collision { id: id(3) })
+    );
+    assert_eq!(doc.state(), &[1]);
+    assert!(doc.changes().eq([&edit(1)]));
+    Ok(())
+}
+
+thread_local! {
+    /// Per-test instrumentation independent of the cached state.
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts reducer calls even when the previous state was discarded.
+#[derive(Eq, PartialEq)]
+struct Count;
+
+impl Operation for Count {
+    type State = ();
+    type Effect = Uuid;
+
+    fn apply(&self, id: Uuid, _: &mut ()) -> Uuid {
+        CALLS.set(CALLS.get() + 1);
+        id
+    }
+}
+
+/// Unsorted appends run once in order, echoes never, late batches replay once.
+#[test]
+fn cache_work() -> Result<(), Collision> {
+    let change = |n| Change {
+        id: id(n),
+        action: Action::Edit(Count),
+    };
+    let mut doc = Materializer::default();
+    doc.push((1..=100_000).map(|n| change(n * 2)))?;
+    assert_eq!(CALLS.replace(0), 100_000);
+    assert_eq!(
+        doc.push([change(200_001)])?,
+        Update::Incremental(vec![id(200_001)])
+    );
+    assert_eq!(CALLS.replace(0), 1);
+    assert_eq!(
+        doc.push([change(2), change(200_001)])?,
+        Update::Incremental(vec![])
+    );
+    assert_eq!(CALLS.replace(0), 0);
+    assert_eq!(
+        doc.push([change(200_003), change(200_002), change(200_003)])?,
+        Update::Incremental(vec![id(200_002), id(200_003)])
+    );
+    assert_eq!(CALLS.replace(0), 2);
+    assert_eq!(
+        doc.push([change(200_004), change(7), change(1)])?,
+        Update::Rebuilt
+    );
+    assert_eq!(CALLS.replace(0), doc.changes().len());
+    Ok(())
+}
+
+/// Computes the reference result by repeatedly removing a single leaf undo.
+/// Unlike the library this uses no incoming-edge counts or queue.
+fn reference(history: &BTreeMap<Uuid, Change<Mark>>) -> (Vec<u8>, HashSet<Uuid>) {
+    let mut undos = BTreeMap::new();
+    for (&id, change) in history {
+        if let Action::Undo(target) = change.action {
+            undos.insert(id, target);
+        }
+    }
+    let mut cancelled = HashSet::new();
+    while let Some((&leaf, &target)) = undos
+        .iter()
+        .find(|(id, _)| !undos.values().any(|t| t == *id))
+    {
+        undos.remove(&leaf);
+        if !cancelled.contains(&leaf) {
+            cancelled.insert(target);
+        }
+    }
+    let mut marks = Vec::new();
+    for (&id, change) in history {
+        if let Action::Edit(Mark(value)) = change.action
+            && !cancelled.contains(&id)
+        {
+            marks.push(value);
+        }
+    }
+    (marks, cancelled)
+}
+
+proptest! {
+    /// Partition, reorder and duplicate records, then recover in reverse order.
+    #[test]
+    fn every_batch_matches_the_reference(
+        records in vec((0_u64..40, 0..8_usize, 0..8_usize), 1..=32),
+    ) {
+        let mut batches = vec![Vec::new(); 8];
+        for (index, (target, first, echo)) in records.into_iter().enumerate() {
+            let n = index as u64;
+            let change = if target < 24 { undo(n, target) } else { edit(n) };
+            batches[first].push(change.clone());
+            batches[echo].push(change);
+        }
+        let mut doc = Materializer::default();
+        let mut history = BTreeMap::new();
+        for batch in batches {
+            history.extend(batch.iter().cloned().map(|change| (change.id, change)));
+            doc.push(batch).expect("consistent records");
+            let (marks, cancelled) = reference(&history);
+            prop_assert_eq!(doc.state(), &marks);
+            prop_assert_eq!(doc.changes().collect::<Vec<_>>(), history.values().collect::<Vec<_>>());
+            for id in (0..32).map(id) {
+                prop_assert_eq!(doc.is_cancelled(id), cancelled.contains(&id));
+            }
+        }
+        let mut recovered = Materializer::default();
+        recovered.push(doc.changes().rev().cloned()).expect("consistent records");
+        recovered.rebuild();
+        prop_assert_eq!(recovered.state(), doc.state());
+    }
+}
