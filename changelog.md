@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.0.0] - Unreleased
+## [2.0.0] - 2026-12-26
 
 ### Added
 
@@ -17,6 +17,6 @@
 
 Initial release.
 
-[2.0.0]: https://github.com/mbr/opset/compare/3b9aed7...HEAD
+[2.0.0]: https://github.com/mbr/opset/compare/3b9aed7...7e009ab
 [1.0.1]: https://github.com/mbr/opset/compare/60fb6be...3b9aed7
 [1.0.0]: https://github.com/mbr/opset/tree/60fb6be
