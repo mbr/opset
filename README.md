@@ -1,8 +1,28 @@
 # upset
 
-Turn a sequential state machine into a replicated data type with selective undo.
+Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state materialization. You supply the operations; `upset` takes care of the rest!
 
-Replicas exchange immutable **changes**, not snapshots. Merging means taking the union of two sets. The current state is what you get by applying the uncancelled edits in UUID order. Edits do not have to commute.
+## Grow-only set
+
+[CRDTs](https://crdt.tech/) are conflict-free replicated data types, which is a mouthful. Slightly simplified, they're a way to distribute data so that it can be edited simultaneously by multiple parties and still be merged in the end without anyone ever having to resolve a merge conflict!
+
+A [grow-only set](<https://en.wikipedia.org/wiki/Conflict-free_replicated_data_type#G-Set_(Grow-only_Set)>) is one of the simplest of these CRDTs. It's a set of unique items that keeps growing forever. So if Alice and Bob each start with a common set of `{A, B}` and Alice adds `X` while Bob adds `Y`, they end up with `{A, B, X}` and `{A, B, Y}`, respectively.
+
+_Merging these into one set again is conflict-free._ For example, Alice and Bob can send each other their entire sets, take the union and both end up with `{A, B, X, Y}`.
+
+[G-Sets](https://crdt.tech/papers.html#Tschudin2022connectionless) (as cool people call them) have two important properties: their elements have no inherent order (they're sets, so `{A, B, X, Y}` is the same as `{Y, A, X, B}`), and no elements can ever be removed.
+
+## OpSets
+
+We can now define what an operation means. An operation describes a change to some state. If we give each operation a unique ID and define a total order on those IDs, we have a well-defined order in which to apply the operations. If we had unique timestamps, for example, we could represent each operation as `(timestamp, change)`, with `change` being something like `CreateThing`, `UpdateThing` or `DeleteThing`.
+
+Now that our operations are nicely ordered by timestamp, we can go ahead and merge different sets of them. Our state starts out empty, and we apply each operation to it in order. The one thing we still have to take into account is _conflict-freeness_: sometimes operations might seem nonsensical. For example, if Alice deletes thing `X` on her machine and Bob updates thing `X` on his, we might end up with `CreateThing(X), DeleteThing(X), UpdateThing(X)` when we merge the two sets.
+
+The solution here is to simply allow "nonsensical" operations -- by doing nothing! Updating a thing that no longer exists simply leaves the state unchanged. So does deleting a nonexistent thing.
+
+## `upset`'s design choices
+
+`upset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7).
 
 ## Example
 
