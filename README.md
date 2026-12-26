@@ -117,6 +117,18 @@ assert_eq!(alice.into_state(), bob.into_state());
 # Ok::<(), upset::Collision>(())
 ```
 
+## Patterns
+
+OpSets make a few common patterns easy:
+
+- **Multiplayer editing:** As in our example, any number of people can edit the same document if we represent it as a set of operations.
+- **Load and save:** Simply write the set of operations to disk, preferably in the order returned by [`Materializer::changes`]. To load it again, start with the same initial state and pass the operations to [`Materializer::push`]. See `serde` below.
+- **Unlimited undo:** Already built in!
+
+## Features
+
+- `serde`: [`Change`] and [`Action`] implement `Serialize` and `Deserialize` if your operation type implements the respective traits. Support is enabled unconditionally.
+
 ## What gets replicated?
 
 A [`Change`] pairs a UUIDv7 with an [`Action`]: either a domain edit or an undo targeting another change. Persist these records, including cancelled ones. Retry the original record, not another call to `Change::edit`. Reusing an ID for a different action is a [`Collision`], not an update.
