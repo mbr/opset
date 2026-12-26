@@ -4,7 +4,7 @@ Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state ma
 
 ## Grow-only set
 
-[CRDTs](https://crdt.tech/) are conflict-free replicated data types, which is a mouthful. Slightly simplified, they're a way to distribute data so that it can be edited simultaneously by multiple parties and still be merged in the end without anyone ever having to resolve a merge conflict!
+[CRDTs](https://crdt.tech/) are conflict-free replicated data types, which is a mouthful. Slightly simplified, they're a way to distribute data so that it can be edited simultaneously by multiple parties and still be merged automatically in the end. That doesn't mean everybody will be happy with the result!
 
 A [grow-only set](<https://en.wikipedia.org/wiki/Conflict-free_replicated_data_type#G-Set_(Grow-only_Set)>) is one of the simplest of these CRDTs. It's a set of unique items that keeps growing forever. So if Alice and Bob each start with a common set of `{A, B}` and Alice adds `X` while Bob adds `Y`, they end up with `{A, B, X}` and `{A, B, Y}`, respectively.
 
@@ -24,9 +24,11 @@ apply: (State, Operation) -> State
 
 There's one important restriction on our operations: applying them has to be deterministic. Given the same state and the same operation, we must always end up with the same new state.
 
-The one thing we still have to take into account is _conflict-freeness_: sometimes operations might seem nonsensical. For example, if Alice deletes thing `X` on her machine and Bob updates thing `X` on his, we might end up with `CreateThing(X), DeleteThing(X), UpdateThing(X)` when we order the merged set by timestamp.
+There's one more thing to take into account: sometimes operations might seem nonsensical. For example, if Alice deletes thing `X` on her machine and Bob updates thing `X` on his, we might end up with `CreateThing(X), DeleteThing(X), UpdateThing(X)` when we order the merged set by timestamp.
 
 We have to define what happens even for these "nonsensical" operations. One simple solution is to do nothing! Updating a thing that no longer exists simply leaves the state unchanged, as does deleting a nonexistent thing.
+
+Now armed with OpSets, we can do a little trick: represent all our application data as a stream of operations instead of a snapshot of the current state. We'll still materialize the state, but whenever we want to persist or share it, we just use the OpSet.
 
 ## `upset`'s design choices
 
@@ -36,7 +38,7 @@ These UUIDs often pull double duty. If an operation creates an item, we can reus
 
 `upset` also has built-in undo support: assume Alice decides she didn't want to delete `X` after all. We can't very well remove `DeleteThing(X)` from our grow-only set. So we add _another_ operation, `Undo`, which takes the ID of the operation we'd like to undo. `upset` simply skips Alice's `DeleteThing(X)` when applying the operations, and all of a sudden Bob's `UpdateThing(X)` makes sense again! Since `Undo` is itself an operation with an ID, we get redo for free by undoing the undo!
 
-Applying all the operations to our initial state to arrive at the current state is called _materialization_, which the aptly named [`Materializer`] takes care of.
+Applying all the uncancelled edits to our initial state to arrive at the current state is called _materialization_, which the aptly named [`Materializer`] takes care of.
 
 Materialization is incremental: as long as new edits sort after all previously known operations, we can simply apply them to the current state. If we receive an operation that needs to be inserted somewhere in the middle, or an `Undo`, we have to rebuild the state from scratch.
 
@@ -49,6 +51,8 @@ One downside of this approach is that we have to keep the entire history of oper
 Alice and Bob share a todo list. While offline, Alice checks off a task and Bob renames it. When they sync, both edits survive. Alice can even undo her checkmark without losing Bob's new title.
 
 Implement [`Operation`] as if there were only one user. The ID of the `Add` change doubles as the task ID, so later edits can refer to the task even if its title changes.
+
+Applying an operation can also return an arbitrary value (`Effect`). Here we return the ID of the affected task so a UI knows which row to redraw, or `None` if the task doesn't exist.
 
 ```rust
 use std::collections::BTreeMap;
@@ -65,56 +69,57 @@ struct Task {
 enum Edit {
     Add(String),
     Rename(Uuid, String),
-    SetDone(Uuid, bool),
+    Check(Uuid),
 }
 
 impl Operation for Edit {
     type State = BTreeMap<Uuid, Task>;
-    type Effect = ();
+    type Effect = Option<Uuid>;
 
-    fn apply(&self, id: Uuid, tasks: &mut Self::State) {
+    fn apply(&self, id: Uuid, tasks: &mut Self::State) -> Self::Effect {
         match self {
-            Edit::Add(title) => {
-                tasks.insert(id, Task { title: title.clone(), done: false });
+            Self::Add(title) => {
+                let title = title.clone();
+                tasks.insert(id, Task { title, done: false });
+                Some(id)
             }
-            Edit::Rename(id, title) => if let Some(task) = tasks.get_mut(id) {
-                task.title = title.clone();
-            },
-            Edit::SetDone(id, done) => if let Some(task) = tasks.get_mut(id) {
-                task.done = *done;
-            },
+            Self::Rename(id, title) => {
+                tasks.get_mut(id)?.title.clone_from(title);
+                Some(*id)
+            }
+            Self::Check(id) => {
+                tasks.get_mut(id)?.done = true;
+                Some(*id)
+            }
         }
     }
 }
 
-let mut alice = Materializer::default();
-let add = Change::edit(Edit::Add("Buy milk".into()));
-let milk = add.id;
-alice.push([add])?;
-let mut bob = alice.clone();
+fn main() -> Result<(), upset::Collision> {
+    let mut alice = Materializer::default();
+    let add = Change::edit(Edit::Add("Buy milk".into()));
+    let milk = add.id;
+    alice.push([add])?;
+    let mut bob = alice.clone();
 
-// Edit the same task independently, then exchange just the new changes.
-let check = Change::edit(Edit::SetDone(milk, true));
-let rename = Change::edit(Edit::Rename(milk, "Buy oat milk".into()));
-alice.push([check.clone()])?;
-bob.push([rename.clone()])?;
+    let check = Change::edit(Edit::Check(milk));
+    alice.push([check.clone()])?;
+    bob.push([Change::edit(Edit::Rename(milk, "Buy oat milk".into()))])?;
 
-alice.push([rename])?;
-bob.push([check.clone()])?;
-assert_eq!(alice.state(), bob.state());
-assert_eq!(alice.state()[&milk].title, "Buy oat milk");
-assert!(alice.state()[&milk].done);
+    alice.push(bob.changes().cloned())?;
+    bob.push(alice.changes().cloned())?;
+    assert_eq!(alice.state(), bob.state());
+    assert!(alice.state()[&milk].done);
 
-// Undo the checkmark, not the task or its new title.
-let undo = Change::undo(check.id);
-alice.push([undo.clone()])?;
-assert!(!alice.state()[&milk].done);
-assert_eq!(alice.state()[&milk].title, "Buy oat milk");
+    let undo = Change::undo(check.id);
+    alice.push([undo.clone()])?;
+    assert!(!alice.state()[&milk].done);
+    assert_eq!(alice.state()[&milk].title, "Buy oat milk");
 
-// Redo by undoing the undo.
-alice.push([Change::undo(undo.id)])?;
-assert_eq!(alice.into_state(), bob.into_state());
-# Ok::<(), upset::Collision>(())
+    alice.push([Change::undo(undo.id)])?;
+    assert_eq!(alice.state(), bob.state());
+    Ok(())
+}
 ```
 
 ## Patterns
@@ -122,7 +127,7 @@ assert_eq!(alice.into_state(), bob.into_state());
 OpSets make a few common patterns easy:
 
 - **Multiplayer editing:** As in our example, any number of people can edit the same document if we represent it as a set of operations.
-- **Load and save:** Simply write the set of operations to disk, preferably in the order returned by [`Materializer::changes`]. To load it again, start with the same initial state and pass the operations to [`Materializer::push`]. See `serde` below.
+- **Load and save:** Simply write the set of operations to disk in the order returned by [`Materializer::changes`] (see `serde` below). To load it again, start with the same initial state and pass the operations to [`Materializer::push`]. Keep in mind that changing the semantics of an operation also changes how old documents are loaded.
 - **Unlimited undo:** Already built in!
 
 ## Features
