@@ -133,3 +133,5 @@ OpSets make a few common patterns easy:
 ## Features
 
 - `serde` (enabled by default): [`Change`] and [`Action`] implement `Serialize` and `Deserialize` if your operation type implements the respective traits.
+
+`opset` supports WebAssembly out of the box. Just make sure your [`Operation`] compiles to WebAssembly, too.
