@@ -17,10 +17,11 @@ default = ["serde"]
 serde = ["dep:serde", "uuid/serde"]
 
 [dependencies]
+rand_core = "0.10"
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
-uuid = { version = "1.30", features = ["js", "v7"] }
+uuid = { version = "1.30", features = ["js", "v7", "v8"] }
 
 [dev-dependencies]
-proptest = { version = "1", default-features = false, features = ["std"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde_json = "1"

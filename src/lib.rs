@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod lamport;
 mod undo;
 
 /// The sequential semantics of one application edit.

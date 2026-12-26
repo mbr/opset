@@ -134,6 +134,7 @@ name = "opset"
 version = "1.0.1"
 dependencies = [
  "proptest",
+ "rand_core",
  "serde",
  "serde_json",
  "thiserror",
