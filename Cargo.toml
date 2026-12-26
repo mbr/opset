@@ -3,8 +3,9 @@ name = "upset"
 description = "Replicated state machines from ordered operation sets"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/mbr/upset"
+include = ["/src/**", "/tests/**", "/README.md", "/LICENSE-*"]
 documentation = "https://docs.rs/upset"
 readme = "README.md"
 keywords = ["crdt", "opset", "replication", "undo"]
@@ -17,7 +18,8 @@ serde = ["dep:serde", "uuid/serde"]
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
-uuid = { version = "1", features = ["js", "v7"] }
+uuid = { version = "1.30", features = ["js", "v7"] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"

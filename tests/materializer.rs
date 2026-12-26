@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 /// An order-sensitive edit with an observable effect for every invocation.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 struct Mark(u8);
 
 impl Operation for Mark {
@@ -37,11 +38,83 @@ fn edit(n: u64) -> Change<Mark> {
 }
 
 /// Creates an undo with no ordering constraint relative to its target.
-fn undo(n: u64, target: u64) -> Change<Mark> {
+fn undo<O>(n: u64, target: u64) -> Change<O> {
     Change {
         id: id(n),
         action: Action::Undo(id(target)),
     }
+}
+
+/// Local edits and undos share a single increasing sequence of IDs.
+#[test]
+fn local_changes_follow_creation_order() {
+    let mut previous = Change::edit(Mark(0)).id;
+    for _ in 0..128 {
+        let undo = Change::<Mark>::undo(previous);
+        let next = Change::edit(Mark(1));
+        assert!(previous < undo.id && undo.id < next.id);
+        previous = next.id;
+    }
+}
+
+/// Previously saved edits and undos must still decode and retain their shape.
+#[cfg(feature = "serde")]
+#[test]
+fn saved_history() -> Result<(), serde_json::Error> {
+    let saved = serde_json::json!([
+        {
+            "id": "019c0000-0000-7000-8000-000000000001",
+            "action": {"Edit": 1}
+        },
+        {
+            "id": "019c0000-0000-7000-8000-000000000002",
+            "action": {"Undo": "019c0000-0000-7000-8000-000000000001"}
+        }
+    ]);
+    let changes = [edit(1), undo(2, 1)];
+    assert_eq!(serde_json::to_value(&changes)?, saved);
+    assert_eq!(serde_json::from_value::<Vec<Change<Mark>>>(saved)?, changes);
+    Ok(())
+}
+
+/// Edits to a single item that may not exist during replay.
+#[derive(Eq, PartialEq)]
+enum Edit {
+    /// Creates the item with its initial title.
+    Create,
+    /// Changes the title only if the item exists.
+    Rename,
+}
+
+impl Operation for Edit {
+    type State = Option<&'static str>;
+    type Effect = ();
+
+    fn apply(&self, _: Uuid, title: &mut Self::State) {
+        match self {
+            Self::Create => *title = Some("Buy milk"),
+            Self::Rename if title.is_some() => *title = Some("Buy oat milk"),
+            Self::Rename => {}
+        }
+    }
+}
+
+/// Redoing creation restores the effect of a later, never-cancelled rename.
+#[test]
+fn undo_creation_preserves_dependent_edits() -> Result<(), Collision> {
+    let mut doc = Materializer::default();
+    let change = |n, op| Change {
+        id: id(n),
+        action: Action::Edit(op),
+    };
+    doc.push([change(1, Edit::Create), change(2, Edit::Rename)])?;
+    assert_eq!(doc.state(), &Some("Buy oat milk"));
+    doc.push([undo(3, 1)])?;
+    assert_eq!(doc.state(), &None);
+    assert!(!doc.is_cancelled(id(2)));
+    doc.push([undo(4, 3)])?;
+    assert_eq!(doc.state(), &Some("Buy oat milk"));
+    Ok(())
 }
 
 /// A pending undo must also apply to an edit arriving on the append path.
@@ -86,6 +159,18 @@ fn collisions_reject_the_entire_batch() -> Result<(), Collision> {
     );
     assert_eq!(
         doc.push([edit(2), edit(3), undo(3, 1)]),
+        Err(Collision { id: id(3) })
+    );
+    let different_mark = Change {
+        id: id(1),
+        ..edit(2)
+    };
+    assert_eq!(
+        doc.push([edit(2), different_mark]),
+        Err(Collision { id: id(1) })
+    );
+    assert_eq!(
+        doc.push([undo(3, 1), undo(3, 2)]),
         Err(Collision { id: id(3) })
     );
     assert_eq!(doc.state(), &[1]);
@@ -202,6 +287,7 @@ proptest! {
         }
         let mut recovered = Materializer::default();
         recovered.push(doc.changes().rev().cloned()).expect("consistent records");
+        prop_assert_eq!(recovered.state(), doc.state());
         recovered.rebuild();
         prop_assert_eq!(recovered.state(), doc.state());
     }

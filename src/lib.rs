@@ -19,7 +19,8 @@ pub trait Operation: Eq {
     /// Everything needed to interpret the next edit, including nonvisual state.
     ///
     /// The materializer clones the seed on initialization and replay, not on
-    /// each edit. Mutating a clone must never change the seed.
+    /// each edit. Cloning a materializer also clones its current state.
+    /// Mutating a clone must not affect the original or any other clone.
     type State: Clone;
 
     /// A disposable hint to the caller, such as a dirty region or simply `()`.
@@ -50,6 +51,11 @@ pub struct Change<O> {
 
 impl<O> Change<O> {
     /// Gives an application edit a fresh UUIDv7.
+    ///
+    /// IDs increase within a process, but not necessarily across replicas.
+    /// Even with synchronized clocks, two edits in the same millisecond can
+    /// sort in either order. For example, a rename can sort before the edit
+    /// that created the item, even if the user already saw it.
     pub fn edit(operation: O) -> Self {
         Self {
             id: Uuid::now_v7(),
@@ -166,7 +172,10 @@ impl<O: Operation> Materializer<O> {
     ///
     /// Identical copies are free of application work. New edits sorting after
     /// the known history take logarithmic time each plus their own application
-    /// cost. Any new undo or earlier insertion causes one full replay.
+    /// cost. A batch containing any new undo or earlier insertion triggers
+    /// one full replay. When loading a document or catching up with another
+    /// replica, pass all available changes in one call to avoid repeated
+    /// replays.
     ///
     /// A batch is not an undo unit. Encode a group of edits as one operation
     /// if they should always be undone together.
