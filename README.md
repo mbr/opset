@@ -16,17 +16,25 @@ Merging these into one set again is conflict-free. For example, Alice and Bob ca
 
 We can now define what an operation means: an operation describes a change to some state. If we give each operation a unique ID and define a total order on those IDs, we have a well-defined order in which to apply the operations. If we had unique timestamps, for example, we could represent each operation as `(timestamp, change)`, with `change` being something like `CreateThing`, `UpdateThing` or `DeleteThing`.
 
-Now that our operations are nicely ordered by timestamp, we can go ahead and merge different sets of them. Our state starts out empty, and we apply each operation to it in order. The one thing we still have to take into account is _conflict-freeness_: sometimes operations might seem nonsensical. For example, if Alice deletes thing `X` on her machine and Bob updates thing `X` on his, we might end up with `CreateThing(X), DeleteThing(X), UpdateThing(X)` when we merge the two sets.
+To merge two sets of operations, we simply take their union, just as before. So what did we need the timestamps for? Well, now Alice and Bob can each start with an empty state and apply the operations in the same order!
 
-The solution here is to simply allow "nonsensical" operations, by doing nothing! Updating a thing that no longer exists simply leaves the state unchanged, as does deleting a nonexistent thing.
+```text
+apply: (State, Operation) -> State
+```
+
+There's one important restriction on our operations: applying them has to be deterministic. Given the same state and the same operation, we must always end up with the same new state. So if we want to create a thing with a random color, we'd better roll the dice when creating the operation, not when applying it!
+
+The one thing we still have to take into account is _conflict-freeness_: sometimes operations might seem nonsensical. For example, if Alice deletes thing `X` on her machine and Bob updates thing `X` on his, we might end up with `CreateThing(X), DeleteThing(X), UpdateThing(X)` when we order the merged set by timestamp.
+
+We have to define what happens even for these "nonsensical" operations. One simple solution is to do nothing! Updating a thing that no longer exists simply leaves the state unchanged, as does deleting a nonexistent thing.
 
 ## `upset`'s design choices
 
-`upset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (beware of clock skew, though: `upset` trusts that clocks are reasonably in sync).
+`upset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (be mindful of clock skew, though: `upset` trusts that clocks are reasonably in sync).
 
 Now what if Alice decides she didn't want to delete `X` after all? We can't very well remove `DeleteThing(X)` from our grow-only set. So we add _another_ operation, `Undo`, which takes the ID of the operation we'd like to undo. `upset` simply skips Alice's `DeleteThing(X)` when applying the operations, and all of a sudden Bob's `UpdateThing(X)` makes sense again! We didn't even have to teach `upset` how to undelete a thing. And since `Undo` is itself an operation with an ID, we get redo for free by undoing the undo!
 
-Applying all the operations to our initial state to arrive at the current state is called _materialization_. Now it would be a little silly to do this every time we add a todo, so `upset` keeps the current state around. As long as new edits sort after the ones we already have, we just apply them to the current state. If an operation sneaks in somewhere in the middle or we get an `Undo`, we start over from scratch.
+Applying all the operations to our initial state to arrive at the current state is called _materialization_. The aptly named [`Materializer`] takes care of this for us. Now it would be a little silly to do this every time we add a todo, so `upset` keeps the current state around. As long as new edits sort after the ones we already have, we just apply them to the current state. If an operation sneaks in somewhere in the middle or we get an `Undo`, we start over from scratch.
 
 How do Alice and Bob get hold of each other's operations? `upset` has no idea. You can have them write to the same PostgreSQL table, for example, or mail each other USB sticks.
 
@@ -65,49 +73,42 @@ impl Operation for Edit {
             Edit::Add(title) => {
                 tasks.insert(id, Task { title: title.clone(), done: false });
             }
-            Edit::Rename(task, title) => {
-                if let Some(task) = tasks.get_mut(task) {
-                    task.title = title.clone();
-                }
-            }
-            Edit::SetDone(task, done) => {
-                if let Some(task) = tasks.get_mut(task) {
-                    task.done = *done;
-                }
-            }
+            Edit::Rename(id, title) => if let Some(task) = tasks.get_mut(id) {
+                task.title = title.clone();
+            },
+            Edit::SetDone(id, done) => if let Some(task) = tasks.get_mut(id) {
+                task.done = *done;
+            },
         }
     }
 }
 
-let mut alice = Materializer::<Edit>::default();
-let mut bob = Materializer::<Edit>::default();
+let mut alice = Materializer::default();
 let add = Change::edit(Edit::Add("Buy milk".into()));
 let milk = add.id;
-alice.push([add.clone()])?;
-bob.push([add])?;
+alice.push([add])?;
+let mut bob = alice.clone();
 
-// Edit the same task independently.
+// Edit the same task independently, then exchange just the new changes.
 let check = Change::edit(Edit::SetDone(milk, true));
-let check_id = check.id;
-alice.push([check])?;
-bob.push([Change::edit(Edit::Rename(milk, "Buy oat milk".into()))])?;
+let rename = Change::edit(Edit::Rename(milk, "Buy oat milk".into()));
+alice.push([check.clone()])?;
+bob.push([rename.clone()])?;
 
-// Exchange histories. Changes already seen are ignored.
-alice.push(bob.changes().cloned())?;
-bob.push(alice.changes().cloned())?;
+alice.push([rename])?;
+bob.push([check.clone()])?;
 assert_eq!(alice.state(), bob.state());
 assert_eq!(alice.state()[&milk].title, "Buy oat milk");
 assert!(alice.state()[&milk].done);
 
 // Undo the checkmark, not the task or its new title.
-let undo = Change::undo(check_id);
-let undo_id = undo.id;
-alice.push([undo])?;
+let undo = Change::undo(check.id);
+alice.push([undo.clone()])?;
 assert!(!alice.state()[&milk].done);
 assert_eq!(alice.state()[&milk].title, "Buy oat milk");
 
 // Redo by undoing the undo.
-alice.push([Change::undo(undo_id)])?;
+alice.push([Change::undo(undo.id)])?;
 assert_eq!(alice.into_state(), bob.into_state());
 # Ok::<(), upset::Collision>(())
 ```
