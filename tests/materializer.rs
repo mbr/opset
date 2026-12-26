@@ -5,8 +5,8 @@ use std::{
     collections::{BTreeMap, HashSet},
 };
 
+use opset::{Action, Change, Collision, Materializer, Operation, Update};
 use proptest::{collection::vec, prop_assert_eq, proptest};
-use upset::{Action, Change, Collision, Materializer, Operation, Update};
 use uuid::Uuid;
 
 /// An order-sensitive edit with an observable effect for every invocation.

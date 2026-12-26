@@ -1,6 +1,6 @@
-# upset
+# opset
 
-Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state materialization, in a [sans-io](https://www.firezone.dev/blog/sans-io) manner. You supply the operations; `upset` takes care of the rest!
+Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state materialization, in a [sans-io](https://www.firezone.dev/blog/sans-io) manner. You supply the operations; `opset` takes care of the rest!
 
 ## Grow-only set
 
@@ -30,21 +30,21 @@ We have to define what happens even for these "nonsensical" operations. One simp
 
 Now armed with OpSets, we can do a little trick: represent all our application data as a stream of operations instead of a snapshot of the current state. We'll still materialize the state, but whenever we want to persist or share it, we just use the OpSet.
 
-## `upset`'s design choices
+## `opset`'s design choices
 
-`upset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (be mindful of clock skew, though: `upset` trusts that clocks are reasonably in sync).
+`opset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (be mindful of clock skew, though: `opset` trusts that clocks are reasonably in sync).
 
 These UUIDs often pull double duty. If an operation creates an item, we can reuse the UUID of the operation as the ID of the item. In our example, `X` could simply be the UUID of the `CreateThing` operation.
 
-`upset` also has built-in undo support: assume Alice decides she didn't want to delete `X` after all. We can't very well remove `DeleteThing(X)` from our grow-only set. So we add _another_ operation, `Undo`, which takes the ID of the operation we'd like to undo. `upset` simply skips Alice's `DeleteThing(X)` when applying the operations, and all of a sudden Bob's `UpdateThing(X)` makes sense again! Since `Undo` is itself an operation with an ID, we get redo for free by undoing the undo!
+`opset` also has built-in undo support: assume Alice decides she didn't want to delete `X` after all. We can't very well remove `DeleteThing(X)` from our grow-only set. So we add _another_ operation, `Undo`, which takes the ID of the operation we'd like to undo. `opset` simply skips Alice's `DeleteThing(X)` when applying the operations, and all of a sudden Bob's `UpdateThing(X)` makes sense again! Since `Undo` is itself an operation with an ID, we get redo for free by undoing the undo!
 
 Applying all the uncancelled edits to our initial state to arrive at the current state is called _materialization_, which the aptly named [`Materializer`] takes care of.
 
 Materialization is incremental: as long as new edits sort after all previously known operations, we can simply apply them to the current state. If we receive an operation that needs to be inserted somewhere in the middle, or an `Undo`, we have to rebuild the state from scratch.
 
-`upset` makes no assumptions about how operations are exchanged between replicas. That's application-specific.
+`opset` makes no assumptions about how operations are exchanged between replicas. That's application-specific.
 
-One downside of this approach is that we have to keep the entire history of operations around. `upset` keeps these in memory and makes no attempt at garbage collection or compaction.
+One downside of this approach is that we have to keep the entire history of operations around. `opset` keeps these in memory and makes no attempt at garbage collection or compaction.
 
 ## Example
 
@@ -55,8 +55,8 @@ Implement [`Operation`] as if there were only one user. The ID of the `Add` chan
 Applying an operation can also return an arbitrary value (`Effect`). Here we return the ID of the affected task so a UI knows which row to redraw, or `None` if the task doesn't exist.
 
 ```rust
+use opset::{Change, Materializer, Operation};
 use std::collections::BTreeMap;
-use upset::{Change, Materializer, Operation};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,7 +95,7 @@ impl Operation for Edit {
     }
 }
 
-fn main() -> Result<(), upset::Collision> {
+fn main() -> Result<(), opset::Collision> {
     let mut alice = Materializer::default();
     let add = Change::edit(Edit::Add("Buy milk".into()));
     let milk = add.id;
