@@ -143,6 +143,9 @@ impl<O: Operation> Materializer<O> {
 
     /// Iterates over the full history in UUID order, including undos and
     /// cancelled edits. Use `.cloned()` to send changes to another replica.
+    ///
+    /// Do not use the largest UUID as a synchronization cursor. A change
+    /// received later can sort before any change already in the set.
     pub fn changes(&self) -> impl DoubleEndedIterator<Item = &Change<O>> + ExactSizeIterator {
         self.changes.values()
     }
