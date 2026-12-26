@@ -1,6 +1,6 @@
 # opset
 
-Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state materialization, in a [sans-io](https://www.firezone.dev/blog/sans-io) manner. You supply the operations; `opset` takes care of the rest!
+Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state materialization. You supply the operations; `opset` takes care of the rest!
 
 ## Grow-only set
 
@@ -32,7 +32,9 @@ Now armed with OpSets, we can do a little trick: represent all our application d
 
 ## `opset`'s design choices
 
-`opset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (be mindful of clock skew, though: `opset` trusts that clocks are reasonably in sync).
+When we create a [`Replica`], we get to choose how it generates IDs for our changes. [`Replica::uuid_v7`] uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (be mindful of clock skew, though: `opset` trusts that clocks are reasonably in sync).
+
+But what if Bob's clock is a minute slow? He might rename an item Alice just created and have his rename sort _before_ its creation. [`Replica::causal_uuid_v7`] makes sure each new change sorts after all the changes we've seen so far, even if that means putting its timestamp in the future. If we don't care about wall-clock time at all, [`Replica::lamport`] uses a [Lamport clock](https://en.wikipedia.org/wiki/Lamport_timestamp) encoded in a UUIDv8 instead.
 
 These UUIDs often pull double duty. If an operation creates an item, we can reuse the UUID of the operation as the ID of the item. In our example, `X` could simply be the UUID of the `CreateThing` operation.
 
@@ -55,7 +57,7 @@ Implement [`Operation`] as if there were only one user. The ID of the `Add` chan
 Applying an operation can also return an arbitrary value (`Effect`). Here we return the ID of the affected task so a UI knows which row to redraw, or `None` if the task doesn't exist.
 
 ```rust
-use opset::{Change, Materializer, Operation};
+use opset::{Operation, Replica};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -95,28 +97,25 @@ impl Operation for Edit {
     }
 }
 
-fn main() -> Result<(), opset::Collision> {
-    let mut alice = Materializer::default();
-    let add = Change::edit(Edit::Add("Buy milk".into()));
-    let milk = add.id;
-    alice.push([add])?;
-    let mut bob = alice.clone();
+fn main() -> Result<(), opset::AuthorError> {
+    let mut alice = Replica::causal_uuid_v7(BTreeMap::new());
+    let mut bob = Replica::causal_uuid_v7(BTreeMap::new());
+    let (milk, _) = alice.edit(Edit::Add("Buy milk".into()))?;
+    bob.push(alice.changes().cloned())?;
 
-    let check = Change::edit(Edit::Check(milk));
-    alice.push([check.clone()])?;
-    bob.push([Change::edit(Edit::Rename(milk, "Buy oat milk".into()))])?;
+    let (check, _) = alice.edit(Edit::Check(milk))?;
+    bob.edit(Edit::Rename(milk, "Buy oat milk".into()))?;
 
     alice.push(bob.changes().cloned())?;
     bob.push(alice.changes().cloned())?;
     assert_eq!(alice.state(), bob.state());
     assert!(alice.state()[&milk].done);
 
-    let undo = Change::undo(check.id);
-    alice.push([undo.clone()])?;
+    let (undo, _) = alice.undo(check)?;
     assert!(!alice.state()[&milk].done);
     assert_eq!(alice.state()[&milk].title, "Buy oat milk");
 
-    alice.push([Change::undo(undo.id)])?;
+    alice.undo(undo)?;
     assert_eq!(alice.state(), bob.state());
     Ok(())
 }
@@ -127,7 +126,7 @@ fn main() -> Result<(), opset::Collision> {
 OpSets make a few common patterns easy:
 
 - **Multiplayer editing:** As in our example, any number of people can edit the same document if we represent it as a set of operations.
-- **Load and save:** Simply write the set of operations to disk in the order returned by [`Materializer::changes`] (see `serde` below). To load it again, start with the same initial state and pass the operations to [`Materializer::push`]. Keep in mind that changing the semantics of an operation also changes how old documents are loaded.
+- **Load and save:** Simply write the set of operations to disk in the order returned by [`Replica::changes`] (see `serde` below). To load it again, start with the same initial state and pass the operations to [`Replica::push`]. Keep in mind that changing the semantics of an operation also changes how old documents are loaded.
 - **Unlimited undo:** Already built in!
 
 ## Features

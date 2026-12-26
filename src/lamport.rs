@@ -26,6 +26,12 @@ pub const fn counter(id: Uuid) -> u64 {
     (id.as_u128() >> 80) as u64
 }
 
+/// Advances the shared 48-bit prefix without wrapping it back to zero.
+pub(super) fn next_counter(previous: Uuid) -> Option<u64> {
+    let next = counter(previous) + 1;
+    (next < 1 << 48).then_some(next)
+}
+
 /// Generates a UUIDv8 one logical tick after `previous`.
 ///
 /// Pass the greatest ID observed or issued locally for this document, or
@@ -39,11 +45,7 @@ pub const fn counter(id: Uuid) -> u64 {
 ///
 /// Returns `None` without using `rng` if the 48-bit counter is exhausted.
 pub fn next_after<R: Rng + ?Sized>(previous: Uuid, rng: &mut R) -> Option<Uuid> {
-    let next = counter(previous) + 1;
-    if next == 1 << 48 {
-        return None;
-    }
-
+    let next = next_counter(previous)?;
     let mut bytes = [0; 16];
     bytes[..6].copy_from_slice(&next.to_be_bytes()[2..]);
     rng.fill_bytes(&mut bytes[6..]);

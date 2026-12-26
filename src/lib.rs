@@ -8,6 +8,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod lamport;
+mod replica;
 mod undo;
 
 /// The sequential semantics of one application edit.
@@ -39,8 +40,9 @@ pub trait Operation: Eq {
 
 /// An immutable unit of replication and selective undo.
 ///
-/// The constructors generate UUIDv7 IDs. For retries, persist and resend the
-/// original change. For imports, preserve the original fields verbatim.
+/// [`Change::edit`] and [`Change::undo`] generate ordinary UUIDv7s. Use a
+/// [`Replica`] to order new changes after the ones you've seen. For retries,
+/// persist and resend the original change. Preserve imported IDs verbatim.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Change<O> {
@@ -105,6 +107,41 @@ pub enum Update<E> {
 pub struct Collision {
     /// The conflicting ID, either within the batch or against known history.
     pub id: Uuid,
+}
+
+/// A materializer that also authors local changes.
+///
+/// Choose how to order local changes when creating the replica:
+///
+/// - [`Self::uuid_v7`] uses the local clock, ignoring other writers' clocks.
+/// - [`Self::causal_uuid_v7`] advances past the greatest known ID if necessary.
+/// - [`Self::lamport`] uses a logical counter instead of wall-clock time.
+///
+/// [`Self::edit`] and [`Self::undo`] insert the change before returning its ID
+/// and the resulting [`Update`]. Use [`Self::push`] to merge changes from
+/// other replicas or restore saved history, not to generate new IDs.
+///
+/// The two causal modes use the full history as their clock, including undos
+/// and cancelled edits. They order each local change after everything seen so
+/// far, but a concurrent change can still arrive later and sort earlier.
+pub struct Replica<O: Operation, R = ()> {
+    /// History and cached application state.
+    materializer: Materializer<O>,
+    /// Source of randomness for logical IDs, unused in UUIDv7 modes.
+    rng: R,
+    /// The chosen policy, fixed for the lifetime of the replica.
+    next_id: fn(Uuid, &mut R) -> Option<Uuid>,
+}
+
+/// Failure to insert a locally authored change.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum AuthorError {
+    /// The next logical tick or millisecond would exceed 48 bits.
+    #[error("change ID clock exhausted")]
+    ClockExhausted,
+    /// A different change already has the generated ID.
+    #[error(transparent)]
+    Collision(#[from] Collision),
 }
 
 /// A grow-only operation set and its cached sequential interpretation.
