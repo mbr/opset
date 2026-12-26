@@ -1,6 +1,6 @@
 # upset
 
-Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state materialization. You supply the operations; `upset` takes care of the rest!
+Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state materialization, in a [sans-io](https://www.firezone.dev/blog/sans-io) manner. You supply the operations; `upset` takes care of the rest!
 
 ## Grow-only set
 
@@ -8,21 +8,29 @@ Implements an [OpSet](https://arxiv.org/abs/1805.04263) CRDT, including state ma
 
 A [grow-only set](<https://en.wikipedia.org/wiki/Conflict-free_replicated_data_type#G-Set_(Grow-only_Set)>) is one of the simplest of these CRDTs. It's a set of unique items that keeps growing forever. So if Alice and Bob each start with a common set of `{A, B}` and Alice adds `X` while Bob adds `Y`, they end up with `{A, B, X}` and `{A, B, Y}`, respectively.
 
-_Merging these into one set again is conflict-free._ For example, Alice and Bob can send each other their entire sets, take the union and both end up with `{A, B, X, Y}`.
+Merging these into one set again is conflict-free. For example, Alice and Bob can send each other their entire sets, take the union and both end up with `{A, B, X, Y}`.
 
 [G-Sets](https://crdt.tech/papers.html#Tschudin2022connectionless) (as cool people call them) have two important properties: their elements have no inherent order (they're sets, so `{A, B, X, Y}` is the same as `{Y, A, X, B}`), and no elements can ever be removed.
 
 ## OpSets
 
-We can now define what an operation means. An operation describes a change to some state. If we give each operation a unique ID and define a total order on those IDs, we have a well-defined order in which to apply the operations. If we had unique timestamps, for example, we could represent each operation as `(timestamp, change)`, with `change` being something like `CreateThing`, `UpdateThing` or `DeleteThing`.
+We can now define what an operation means: an operation describes a change to some state. If we give each operation a unique ID and define a total order on those IDs, we have a well-defined order in which to apply the operations. If we had unique timestamps, for example, we could represent each operation as `(timestamp, change)`, with `change` being something like `CreateThing`, `UpdateThing` or `DeleteThing`.
 
 Now that our operations are nicely ordered by timestamp, we can go ahead and merge different sets of them. Our state starts out empty, and we apply each operation to it in order. The one thing we still have to take into account is _conflict-freeness_: sometimes operations might seem nonsensical. For example, if Alice deletes thing `X` on her machine and Bob updates thing `X` on his, we might end up with `CreateThing(X), DeleteThing(X), UpdateThing(X)` when we merge the two sets.
 
-The solution here is to simply allow "nonsensical" operations -- by doing nothing! Updating a thing that no longer exists simply leaves the state unchanged. So does deleting a nonexistent thing.
+The solution here is to simply allow "nonsensical" operations, by doing nothing! Updating a thing that no longer exists simply leaves the state unchanged, as does deleting a nonexistent thing.
 
 ## `upset`'s design choices
 
-`upset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7).
+`upset` uses [Snowflake](https://en.wikipedia.org/wiki/Snowflake_ID)-style [UUIDv7s](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7), which have the nice property of being ordered by timestamp (beware of clock skew, though: `upset` trusts that clocks are reasonably in sync).
+
+Now what if Alice decides she didn't want to delete `X` after all? We can't very well remove `DeleteThing(X)` from our grow-only set. So we add _another_ operation, `Undo`, which takes the ID of the operation we'd like to undo. `upset` simply skips Alice's `DeleteThing(X)` when applying the operations, and all of a sudden Bob's `UpdateThing(X)` makes sense again! We didn't even have to teach `upset` how to undelete a thing. And since `Undo` is itself an operation with an ID, we get redo for free by undoing the undo!
+
+Applying all the operations to our initial state to arrive at the current state is called _materialization_. Now it would be a little silly to do this every time we add a todo, so `upset` keeps the current state around. As long as new edits sort after the ones we already have, we just apply them to the current state. If an operation sneaks in somewhere in the middle or we get an `Undo`, we start over from scratch.
+
+How do Alice and Bob get hold of each other's operations? `upset` has no idea. You can have them write to the same PostgreSQL table, for example, or mail each other USB sticks.
+
+One slightly unfortunate consequence of using a grow-only set is that, well, it grows. `upset` keeps the entire set in memory and makes no attempt to compact it. Even if Alice and Bob manage to finish and delete every last todo, we still have all the operations that got them there.
 
 ## Example
 
