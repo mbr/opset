@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -40,7 +39,8 @@ pub trait Operation: Eq {
 ///
 /// The constructors generate UUIDv7 IDs. For retries, persist and resend the
 /// original change. For imports, preserve the original fields verbatim.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Change<O> {
     /// Identity, replay position and handle for undo, compared in byte order.
     pub id: Uuid,
@@ -69,7 +69,8 @@ impl<O> Change<O> {
 }
 
 /// The immutable body of a [`Change`].
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub enum Action<O> {
     /// A single application operation, possibly representing a whole gesture.
     Edit(O),

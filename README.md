@@ -127,7 +127,7 @@ OpSets make a few common patterns easy:
 
 ## Features
 
-- `serde`: [`Change`] and [`Action`] implement `Serialize` and `Deserialize` if your operation type implements the respective traits. Support is enabled unconditionally.
+- `serde` (enabled by default): [`Change`] and [`Action`] implement `Serialize` and `Deserialize` if your operation type implements the respective traits.
 
 ## What gets replicated?
 
