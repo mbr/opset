@@ -40,9 +40,10 @@ pub trait Operation: Eq {
 
 /// An immutable unit of replication and selective undo.
 ///
-/// [`Change::edit`] and [`Change::undo`] generate ordinary UUIDv7s. Use a
-/// [`Replica`] to order new changes after the ones you've seen. For retries,
-/// persist and resend the original change. Preserve imported IDs verbatim.
+/// [`Change::edit`] and [`Change::undo`] generate ordinary UUIDv7s. To order
+/// new changes after the ones you've seen, use [`Replica::causal_uuid_v7`]
+/// or [`Replica::lamport`]. For retries, persist and resend the original
+/// change. Preserve imported IDs verbatim.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Change<O> {
@@ -87,7 +88,10 @@ pub enum Action<O> {
     Undo(Uuid),
 }
 
-/// How to refresh a view after [`Materializer::push`].
+/// How to refresh a view after a local edit, undo or merge.
+///
+/// [`Replica::edit`] and [`Replica::undo`] return this alongside the new ID.
+/// [`Replica::push`] and [`Materializer::push`] return one update per batch.
 ///
 /// These hints depend on delivery order. Keep any reproducible transcript in
 /// [`Operation::State`] instead.
@@ -133,13 +137,16 @@ pub struct Replica<O: Operation, R = ()> {
     next_id: fn(Uuid, &mut R) -> Option<Uuid>,
 }
 
-/// Failure to insert a locally authored change.
+/// Failure to author or merge changes on a [`Replica`].
+///
+/// [`Replica::push`] can only fail with a [`Collision`], which converts to
+/// this error with `?`.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum AuthorError {
+pub enum ReplicaError {
     /// The next logical tick or millisecond would exceed 48 bits.
     #[error("change ID clock exhausted")]
     ClockExhausted,
-    /// A different change already has the generated ID.
+    /// Two different actions claimed the same ID.
     #[error(transparent)]
     Collision(#[from] Collision),
 }

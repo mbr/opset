@@ -6,7 +6,7 @@ use rand_core::Rng;
 use uuid::{Timestamp, Uuid};
 
 use crate::{
-    Action, AuthorError, Change, Collision, Materializer, Operation, Replica, Update, lamport,
+    Action, Change, Collision, Materializer, Operation, Replica, ReplicaError, Update, lamport,
 };
 
 impl<O: Operation> Replica<O> {
@@ -57,8 +57,8 @@ impl<O: Operation, R> Replica<O, R> {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthorError`] on clock exhaustion or an ID collision.
-    pub fn edit(&mut self, operation: O) -> Result<(Uuid, Update<O::Effect>), AuthorError> {
+    /// Returns [`ReplicaError`] on clock exhaustion or an ID collision.
+    pub fn edit(&mut self, operation: O) -> Result<(Uuid, Update<O::Effect>), ReplicaError> {
         self.author(Action::Edit(operation))
     }
 
@@ -68,20 +68,24 @@ impl<O: Operation, R> Replica<O, R> {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthorError`] on clock exhaustion or an ID collision.
-    pub fn undo(&mut self, target: Uuid) -> Result<(Uuid, Update<O::Effect>), AuthorError> {
+    /// Returns [`ReplicaError`] on clock exhaustion or an ID collision.
+    pub fn undo(&mut self, target: Uuid) -> Result<(Uuid, Update<O::Effect>), ReplicaError> {
         self.author(Action::Undo(target))
     }
 
     /// Assigns and inserts an ID before the next local change can be authored.
-    fn author(&mut self, action: Action<O>) -> Result<(Uuid, Update<O::Effect>), AuthorError> {
+    fn author(&mut self, action: Action<O>) -> Result<(Uuid, Update<O::Effect>), ReplicaError> {
         let previous = self.changes().next_back().map_or(Uuid::nil(), |c| c.id);
-        let id = (self.next_id)(previous, &mut self.rng).ok_or(AuthorError::ClockExhausted)?;
+        let id = (self.next_id)(previous, &mut self.rng).ok_or(ReplicaError::ClockExhausted)?;
         let update = self.push([Change { id, action }])?;
         Ok((id, update))
     }
 
     /// Merges existing changes without replacing their IDs.
+    ///
+    /// The replica's ordering policy applies only to [`Self::edit`] and
+    /// [`Self::undo`]. Even on a causal replica, a change received here can
+    /// sort before one it depends on if its author used ordinary UUIDv7s.
     ///
     /// # Errors
     ///

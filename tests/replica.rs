@@ -1,6 +1,6 @@
 //! Local authoring against remote and restored histories.
 
-use opset::{Action, AuthorError, Change, Operation, Replica, Update, lamport};
+use opset::{Action, Change, Operation, Replica, ReplicaError, Update, lamport};
 use proptest::test_runner::{RngAlgorithm, TestRng};
 use uuid::{Uuid, uuid};
 
@@ -28,7 +28,7 @@ fn future() -> Change<Append> {
 
 /// Ordinary UUIDv7s can cause a replay; causal UUIDv7s append instead.
 #[test]
-fn clock_skew() -> Result<(), AuthorError> {
+fn clock_skew() -> Result<(), ReplicaError> {
     let mut plain = Replica::uuid_v7(Vec::new());
     plain.push([future()])?;
     let (early, update) = plain.edit(Append(2))?;
@@ -52,7 +52,7 @@ fn clock_skew() -> Result<(), AuthorError> {
 
 /// Loading mixed history accounts for cancelled changes and undo records.
 #[test]
-fn resume_logical_time() -> Result<(), AuthorError> {
+fn resume_logical_time() -> Result<(), ReplicaError> {
     let mut doc = Replica::lamport(Vec::new(), TestRng::deterministic_rng(RngAlgorithm::ChaCha));
     let cancel = Change {
         id: uuid!("00000000-0001-8000-8000-000000000000"),
@@ -81,7 +81,7 @@ fn resume_logical_time() -> Result<(), AuthorError> {
 
 /// Neither causal clock can wrap or partially insert a change on exhaustion.
 #[test]
-fn exhausted_clocks() -> Result<(), AuthorError> {
+fn exhausted_clocks() -> Result<(), ReplicaError> {
     let mut causal = Replica::causal_uuid_v7(Vec::new());
     let mut logical =
         Replica::lamport(Vec::new(), TestRng::deterministic_rng(RngAlgorithm::ChaCha));
@@ -91,8 +91,8 @@ fn exhausted_clocks() -> Result<(), AuthorError> {
     };
     causal.push([last()])?;
     logical.push([last()])?;
-    assert_eq!(causal.edit(Append(2)), Err(AuthorError::ClockExhausted));
-    assert_eq!(logical.undo(last().id), Err(AuthorError::ClockExhausted));
+    assert_eq!(causal.edit(Append(2)), Err(ReplicaError::ClockExhausted));
+    assert_eq!(logical.undo(last().id), Err(ReplicaError::ClockExhausted));
     assert_eq!(causal.changes().len(), 1);
     assert_eq!(logical.changes().len(), 1);
     assert_eq!(causal.state(), &[1]);

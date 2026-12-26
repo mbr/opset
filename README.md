@@ -42,6 +42,8 @@ These UUIDs often pull double duty. If an operation creates an item, we can reus
 
 Applying all the uncancelled edits to our initial state to arrive at the current state is called _materialization_, which the aptly named [`Materializer`] takes care of.
 
+A [`Replica`] is simply a [`Materializer`] that also knows how to create new changes. If you'd rather generate the IDs yourself, you can use the [`Materializer`] directly.
+
 Materialization is incremental: as long as new edits sort after all previously known operations, we can simply apply them to the current state. If we receive an operation that needs to be inserted somewhere in the middle, or an `Undo`, we have to rebuild the state from scratch.
 
 `opset` makes no assumptions about how operations are exchanged between replicas. That's application-specific.
@@ -55,6 +57,8 @@ Alice and Bob share a todo list. While offline, Alice checks off a task and Bob 
 Implement [`Operation`] as if there were only one user. The ID of the `Add` change doubles as the task ID, so later edits can refer to the task even if its title changes.
 
 Applying an operation can also return an arbitrary value (`Effect`). Here we return the ID of the affected task so a UI knows which row to redraw, or `None` if the task doesn't exist.
+
+Both `edit` and `undo` return the ID of the new change and an [`Update`], which either gives us those effects or tells us to redraw the whole list. We'll ignore the `Update` here.
 
 ```rust
 use opset::{Operation, Replica};
@@ -97,7 +101,7 @@ impl Operation for Edit {
     }
 }
 
-fn main() -> Result<(), opset::AuthorError> {
+fn main() -> Result<(), opset::ReplicaError> {
     let mut alice = Replica::causal_uuid_v7(BTreeMap::new());
     let mut bob = Replica::causal_uuid_v7(BTreeMap::new());
     let (milk, _) = alice.edit(Edit::Add("Buy milk".into()))?;
